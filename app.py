@@ -37,12 +37,15 @@ runtime_logs = deque(maxlen=300)
 runtime_log_lock = threading.Lock()
 
 
-def append_runtime_log(message: str, level: str = "INFO") -> None:
+def append_runtime_log(message: str, level: str = "INFO", category: str = "system", detail: Optional[Dict[str, Any]] = None) -> None:
     entry = {
         "time": datetime.now().strftime("%H:%M:%S"),
         "level": level.upper(),
         "message": str(message),
+        "category": category,
     }
+    if detail:
+        entry["detail"] = detail
     with runtime_log_lock:
         runtime_logs.append(entry)
 
@@ -92,6 +95,7 @@ def initialize_runtime() -> None:
 
 initialize_runtime()
 logger.info("服务初始化完成，题库已加载 %d 条记录", len(question_bank.records))
+append_runtime_log("服务初始化完成", "INFO", "system", {"bank_size": len(question_bank.records)})
 
 
 def tray_image():
@@ -214,7 +218,10 @@ def search():
         local_answer = question_bank.find(question, question_type, options)
         if local_answer is not None:
             increment_metric("local_hits")
-            logger.info("本地题库命中: %s", question[:80])
+            append_runtime_log("本地题库命中", "INFO", "hit", {
+                "source": "本地题库", "question": question[:120], "answer": local_answer[:200],
+                "type": question_type or "-",
+            })
             record_qa(question, question_type, options, local_answer, "本地题库")
             return jsonify(format_answer_for_ocs(question, local_answer))
 
@@ -222,17 +229,23 @@ def search():
             cached_answer = cache.get(question, question_type, options)
             if cached_answer:
                 increment_metric("cache_hits")
-                logger.info("内存缓存命中: %s", question[:80])
+                append_runtime_log("内存缓存命中", "INFO", "hit", {
+                    "source": "内存缓存", "question": question[:120], "answer": cached_answer[:200],
+                    "type": question_type or "-",
+                })
                 record_qa(question, question_type, options, cached_answer, "内存缓存")
                 return jsonify(format_answer_for_ocs(question, cached_answer))
 
         if client is None:
-            logger.warning("请求被拒绝：尚未配置上游 API Key")
+            append_runtime_log("请求被拒绝：尚未配置上游 API Key", "WARNING", "error")
             return jsonify({"code": 0, "msg": "请先在设置中配置上游 API Key"})
 
         prompt = parse_question_and_options(question, options, question_type)
         increment_metric("upstream_requests")
-        logger.info("调用上游模型 %s: %s", Config.OPENAI_MODEL, question[:80])
+        append_runtime_log("调用上游模型", "INFO", "upstream", {
+            "model": Config.OPENAI_MODEL, "question": question[:120],
+            "type": question_type or "-",
+        })
         response = client.chat.completions.create(
             model=Config.OPENAI_MODEL,
             temperature=Config.TEMPERATURE,
@@ -258,11 +271,16 @@ def search():
             cache.set(question, processed_answer, question_type, options)
         question_bank.upsert(question, question_type, options, processed_answer)
         record_qa(question, question_type, options, processed_answer, "上游模型")
-        logger.info("上游模型回答完成: %s", question[:80])
+        append_runtime_log("上游模型回答完成", "INFO", "upstream", {
+            "model": Config.OPENAI_MODEL, "question": question[:120],
+            "answer": processed_answer[:200], "type": question_type or "-",
+        })
         return jsonify(format_answer_for_ocs(question, processed_answer))
     except Exception as exc:
         increment_metric("errors")
-        logger.exception("处理题目时发生错误")
+        append_runtime_log(f"处理题目时发生错误: {exc}", "ERROR", "error", {
+            "question": question[:120] if question else "-",
+        })
         return jsonify({"code": 0, "msg": f"发生错误: {exc}"})
 
 
@@ -305,7 +323,7 @@ def get_runtime_logs():
 def clear_runtime_logs():
     with runtime_log_lock:
         runtime_logs.clear()
-    append_runtime_log("运行日志已清空")
+    append_runtime_log("运行日志已清空", "INFO", "system")
     return jsonify({"success": True, "message": "运行日志已清空"})
 
 
@@ -338,6 +356,7 @@ def update_config():
         return jsonify({"success": False, "message": f"保存配置失败: {exc}"}), 500
 
     port_changed = old_port != Config.PORT
+    append_runtime_log("配置已保存" + ("，端口将在重启后生效" if port_changed else ""), "INFO", "config")
     logger.info("配置已保存%s", "，端口将在重启后生效" if port_changed else "")
     return jsonify(
         {

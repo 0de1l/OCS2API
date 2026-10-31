@@ -38,7 +38,7 @@ class ServiceTests(unittest.TestCase):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         self.assertIn("OCS2API", response.get_data(as_text=True))
-        self.assertIn("runtime-log-output", response.get_data(as_text=True))
+        self.assertIn("log-container", response.get_data(as_text=True))
         self.assertEqual(self.client.get("/api/health").json["status"], "ok")
         self.assertFalse(self.client.get("/api/config").json["api_key_configured"])
 

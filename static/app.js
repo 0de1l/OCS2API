@@ -90,20 +90,78 @@
         } catch (error) { $("#ocs-config").textContent = error.message; }
     }
 
+    function badgeClass(entry) {
+        const cat = entry.category || "";
+        const level = (entry.level || "").toUpperCase();
+        if (cat === "hit") return "badge-hit";
+        if (cat === "upstream") return "badge-upstream";
+        if (cat === "error" || level === "ERROR") return "badge-error";
+        if (level === "WARNING") return "badge-warning";
+        if (cat === "config") return "badge-config";
+        return "badge-system";
+    }
+
+    function badgeLabel(entry) {
+        const cat = entry.category || "";
+        if (cat === "hit") return "命中";
+        if (cat === "upstream") return "上游";
+        if (cat === "error") return "错误";
+        if (cat === "config") return "配置";
+        const level = (entry.level || "").toUpperCase();
+        if (level === "WARNING") return "警告";
+        return "系统";
+    }
+
+    function escapeHtml(str) {
+        const div = document.createElement("div");
+        div.textContent = str;
+        return div.innerHTML;
+    }
+
+    function renderDetailItems(detail) {
+        if (!detail || typeof detail !== "object") return "";
+        const fields = [];
+        if (detail.source) fields.push(`<span class="log-detail-item"><b>来源</b> ${escapeHtml(detail.source)}</span>`);
+        if (detail.model) fields.push(`<span class="log-detail-item"><b>模型</b> ${escapeHtml(detail.model)}</span>`);
+        if (detail.type && detail.type !== "-") fields.push(`<span class="log-detail-item"><b>题型</b> ${escapeHtml(detail.type)}</span>`);
+        if (detail.question) fields.push(`<span class="log-detail-item"><b>题目</b> ${escapeHtml(detail.question)}</span>`);
+        if (detail.answer) fields.push(`<span class="log-detail-item"><b>答案</b> ${escapeHtml(detail.answer)}</span>`);
+        if (detail.bank_size !== undefined) fields.push(`<span class="log-detail-item"><b>题库</b> ${detail.bank_size} 条</span>`);
+        return fields.length ? `<div class="log-detail">${fields.join("")}</div>` : "";
+    }
+
+    function renderLogEntry(entry) {
+        const cls = badgeClass(entry);
+        const label = badgeLabel(entry);
+        const detailHtml = renderDetailItems(entry.detail);
+        return `<div class="log-entry">
+            <span class="log-badge ${cls}">${label}</span>
+            <div class="log-body">
+                <div class="log-message">${escapeHtml(entry.message)}</div>
+                ${detailHtml}
+            </div>
+            <span class="log-time">${escapeHtml(entry.time)}</span>
+        </div>`;
+    }
+
     function renderLogs(data) {
-        const output = $("#runtime-log-output");
-        const shouldStickToBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+        const container = $("#log-container");
+        const empty = $("#log-empty");
+        const shouldStickToBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 30;
         const entries = data.logs || [];
-        output.textContent = entries.length
-            ? entries.map((entry) => `[${entry.time}] ${String(entry.level).padEnd(7)} ${entry.message}`).join("\n")
-            : "> waiting for service output...";
-        $("#log-count").textContent = `${entries.length} lines`;
-        if (shouldStickToBottom) output.scrollTop = output.scrollHeight;
+
+        if (entries.length === 0) {
+            container.innerHTML = '<div class="log-empty">暂无日志数据</div>';
+        } else {
+            container.innerHTML = entries.map(renderLogEntry).join("");
+        }
+        $("#log-count").textContent = `${entries.length} 条`;
+        if (shouldStickToBottom) container.scrollTop = container.scrollHeight;
     }
 
     async function loadLogs() {
         try { renderLogs(await api("/api/logs?limit=200")); }
-        catch (error) { $("#runtime-log-output").textContent = `> log stream unavailable: ${error.message}`; }
+        catch (error) { $("#log-container").innerHTML = `<div class="log-empty">日志连接不可用: ${escapeHtml(error.message)}</div>`; }
     }
 
     async function clearLogs() {
@@ -184,7 +242,27 @@
         } catch (error) { result.textContent = error.message; }
     }
 
+    function navigateTo(pageName) {
+        document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+        document.querySelectorAll(".nav-item").forEach((n) => n.classList.remove("active"));
+        const target = document.querySelector(`.page[data-page="${pageName}"]`);
+        const link = document.querySelector(`.nav-item[href="#${pageName}"]`);
+        if (target) target.classList.add("active");
+        if (link) link.classList.add("active");
+        window.location.hash = pageName;
+    }
+
     document.addEventListener("DOMContentLoaded", async () => {
+        document.querySelectorAll(".nav-item").forEach((item) => {
+            item.addEventListener("click", (e) => {
+                e.preventDefault();
+                const page = item.getAttribute("href").replace("#", "");
+                navigateTo(page);
+            });
+        });
+        const initPage = window.location.hash.replace("#", "") || "overview";
+        navigateTo(initPage);
+
         $("#settings-form").addEventListener("submit", saveConfig);
         $("#refresh-button").addEventListener("click", () => { loadStatus(); loadOcsConfig(); });
         $("#clear-logs").addEventListener("click", clearLogs);
@@ -198,5 +276,10 @@
         await Promise.all([loadStatus(), loadOcsConfig(), loadLogs()]);
         setInterval(loadStatus, 10000);
         setInterval(loadLogs, 3000);
+    });
+
+    window.addEventListener("hashchange", () => {
+        const page = window.location.hash.replace("#", "") || "overview";
+        navigateTo(page);
     });
 }());
