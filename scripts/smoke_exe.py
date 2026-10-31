@@ -66,8 +66,8 @@ def main():
             assert config.get("openai_api_key", "") == ""
             assert json.loads((root / "question_bank.json").read_text(encoding="utf-8")) == []
             assert b"OCS2API" in call("/")
-            assert b"runtime-log-output" in call("/static/app.js")
-            assert b"terminal-output" in call("/static/style.css")
+            assert b"log-container" in call("/static/app.js")
+            assert b"log-entry" in call("/static/style.css")
             record = {"question": "1+1?", "type": "", "options": "", "answer": "2"}
             assert json.loads(call("/api/question-bank/import", [record]))["success"]
             assert json.loads(call("/api/search?" + urllib.parse.urlencode({"title": "1+1?"})))["answer"] == "2"
