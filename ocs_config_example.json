@@ -2,12 +2,18 @@
   {
     "name": "OCS2API",
     "url": "http://localhost:5000/api/search",
-    "method": "get",
+    "method": "post",
+    "type": "GM_xmlhttpRequest",
     "contentType": "json",
     "data": {
       "title": "${title}",
       "type": "${type}",
-      "options": "${options}"
+      "options": "${options}",
+      "suggestion_title": "${suggestion_title}",
+      "suggestion_options": "${suggestion_options}",
+      "images": {
+        "handler": "return (env) => env.images || []"
+      }
     },
     "handler": "return (res)=> res.code === 1 ? [res.question, res.answer] : [res.msg, undefined]"
   }

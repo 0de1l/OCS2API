@@ -25,7 +25,14 @@ from werkzeug.serving import run_simple
 
 from config import Config, QUESTION_BANK_PATH
 from question_bank import QuestionBank
-from utils import SimpleCache, extract_answer, format_answer_for_ocs, parse_question_and_options
+from utils import (
+    SimpleCache,
+    build_user_message_content,
+    compute_images_hash,
+    extract_answer,
+    format_answer_for_ocs,
+    normalize_images,
+)
 
 
 logging.basicConfig(
@@ -38,8 +45,10 @@ runtime_log_lock = threading.Lock()
 
 
 def append_runtime_log(message: str, level: str = "INFO", category: str = "system", detail: Optional[Dict[str, Any]] = None) -> None:
-    entry = {
-        "time": datetime.now().strftime("%H:%M:%S"),
+    now = datetime.now()
+    entry: Dict[str, Any] = {
+        "time": now.strftime("%H:%M:%S"),
+        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
         "level": level.upper(),
         "message": str(message),
         "category": category,
@@ -51,7 +60,11 @@ def append_runtime_log(message: str, level: str = "INFO", category: str = "syste
 
 
 class RuntimeLogHandler(logging.Handler):
+    """Kept for compatibility; only explicitly logged business events populate runtime_logs."""
+
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name != "ai_answer_service":
+            return
         try:
             append_runtime_log(record.getMessage(), record.levelname)
         except Exception:
@@ -59,7 +72,6 @@ class RuntimeLogHandler(logging.Handler):
 
 
 runtime_log_handler = RuntimeLogHandler()
-logging.getLogger().addHandler(runtime_log_handler)
 
 RESOURCE_DIR = Path(__file__).resolve().parent
 app = Flask(
@@ -67,7 +79,21 @@ app = Flask(
     template_folder=str(RESOURCE_DIR / "templates"),
     static_folder=str(RESOURCE_DIR / "static"),
 )
+app.json.sort_keys = False
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 CORS(app)
+
+
+@app.errorhandler(413)
+def request_too_large(_exc):
+    return jsonify({"code": 0, "msg": "请求体过大，请减少图片数量或压缩图片后重试"}), 413
+
+
+@app.after_request
+def add_private_network_header(response):
+    if request.headers.get("Access-Control-Request-Private-Network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 MAX_RECORDS = 100
 qa_records: list[Dict[str, Any]] = []
@@ -180,6 +206,8 @@ def current_status() -> Dict[str, Any]:
         "uptime": round(time.time() - start_time, 1),
         "version": "2.0.0",
         "model": Config.OPENAI_MODEL,
+        "vision_model": Config.VISION_MODEL,
+        "effective_vision_model": Config.effective_vision_model(),
         "upstream_url": Config.OPENAI_API_BASE,
         "api_key_configured": bool(Config.api_key()),
         "cache_enabled": Config.ENABLE_CACHE,
@@ -191,96 +219,231 @@ def current_status() -> Dict[str, Any]:
     }
 
 
+def _is_vision_unsupported_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    keywords = (
+        "image_url",
+        "multimodal",
+        "vision",
+        "does not support image",
+        "images are not supported",
+        "content must be a string",
+        "unknown variant `image_url`",
+    )
+    return any(keyword in text for keyword in keywords)
+
+
+def _extract_usage_tokens(response: Any) -> tuple[Optional[int], Optional[int]]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None, None
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    if isinstance(usage, dict):
+        prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
+        completion_tokens = usage.get("completion_tokens", completion_tokens)
+    try:
+        prompt_val = int(prompt_tokens) if prompt_tokens is not None else None
+        completion_val = int(completion_tokens) if completion_tokens is not None else None
+        return prompt_val, completion_val
+    except (TypeError, ValueError):
+        return None, None
+
+
 @app.route("/api/search", methods=["GET", "POST"])
 def search():
-    """Handle the OCS AnswererWrapper-compatible question request."""
+    """Handle the OCS AnswererWrapper-compatible question request (text and multimodal)."""
+    started = time.perf_counter()
     increment_metric("requests")
     if not verify_access_token():
         return auth_error()
+
+    question = ""
+    question_type = ""
+    options = ""
+    has_images = False
+    images: list[str] = []
+    display_question = ""
+    target_model = ""
+
+    def elapsed_ms() -> int:
+        return max(1, int(round((time.perf_counter() - started) * 1000)))
 
     try:
         if request.method == "GET":
             question = request.args.get("title", "")
             question_type = request.args.get("type", "")
             options = request.args.get("options", "")
+            suggestion_title = request.args.get("suggestion_title", "")
+            suggestion_options = request.args.get("suggestion_options", "")
+            raw_images = request.args.get("images", "")
         else:
             data = request.get_json(silent=True) or {}
             question = data.get("title", request.form.get("title", ""))
             question_type = data.get("type", request.form.get("type", ""))
             options = data.get("options", request.form.get("options", ""))
+            suggestion_title = data.get("suggestion_title", request.form.get("suggestion_title", ""))
+            suggestion_options = data.get("suggestion_options", request.form.get("suggestion_options", ""))
+            raw_images = data.get("images", request.form.get("images"))
 
         question = str(question or "").strip()
         question_type = str(question_type or "").strip()
         options = str(options or "").strip()
-        if not question:
+        suggestion_title = str(suggestion_title or "").strip()
+        suggestion_options = str(suggestion_options or "").strip()
+
+        try:
+            images = normalize_images(raw_images)
+        except ValueError as exc:
+            append_runtime_log(f"图片参数校验失败: {exc}", "WARNING", "error", {
+                "source": "参数校验",
+                "question": (question or suggestion_title)[:200] or "-",
+                "answer": str(exc),
+                "type": question_type or "-",
+                "duration_ms": elapsed_ms(),
+            })
+            return jsonify({"code": 0, "msg": str(exc)})
+
+        if not question and not suggestion_title and not images:
             return jsonify({"code": 0, "msg": "未提供题目内容"})
 
-        local_answer = question_bank.find(question, question_type, options)
-        if local_answer is not None:
-            increment_metric("local_hits")
-            append_runtime_log("本地题库命中", "INFO", "hit", {
-                "source": "本地题库", "question": question[:120], "answer": local_answer[:200],
-                "type": question_type or "-",
-            })
-            record_qa(question, question_type, options, local_answer, "本地题库")
-            return jsonify(format_answer_for_ocs(question, local_answer))
+        has_images = bool(images)
+        images_hash = compute_images_hash(images)
+        display_question = question or suggestion_title or "[图片题目]"
+        cache_question = suggestion_title or question if has_images else question
+        cache_options = suggestion_options or options if has_images else options
+
+        # Image questions are never persisted to the local text question bank and must not
+        # accidentally match text-only entries with identical generic text.
+        if not has_images:
+            local_answer = question_bank.find(question, question_type, options)
+            if local_answer is not None:
+                increment_metric("local_hits")
+                append_runtime_log("本地题库命中", "INFO", "hit", {
+                    "source": "本地题库",
+                    "question": display_question[:300],
+                    "options": options[:400] if options else "",
+                    "answer": local_answer[:300],
+                    "type": question_type or "-",
+                    "duration_ms": elapsed_ms(),
+                })
+                record_qa(display_question, question_type, options, local_answer, "本地题库")
+                return jsonify(format_answer_for_ocs(display_question, local_answer))
 
         if cache:
-            cached_answer = cache.get(question, question_type, options)
+            cached_answer = cache.get(cache_question, question_type, cache_options, images_hash)
             if cached_answer:
                 increment_metric("cache_hits")
-                append_runtime_log("内存缓存命中", "INFO", "hit", {
-                    "source": "内存缓存", "question": question[:120], "answer": cached_answer[:200],
+                log_detail: Dict[str, Any] = {
+                    "source": "内存缓存",
+                    "question": display_question[:300],
+                    "options": options[:400] if options else "",
+                    "answer": cached_answer[:300],
                     "type": question_type or "-",
-                })
-                record_qa(question, question_type, options, cached_answer, "内存缓存")
-                return jsonify(format_answer_for_ocs(question, cached_answer))
+                    "duration_ms": elapsed_ms(),
+                }
+                if has_images:
+                    log_detail["images"] = len(images)
+                append_runtime_log("内存缓存命中", "INFO", "hit", log_detail)
+                record_qa(display_question, question_type, options, cached_answer, "内存缓存")
+                return jsonify(format_answer_for_ocs(display_question, cached_answer))
 
         if client is None:
-            append_runtime_log("请求被拒绝：尚未配置上游 API Key", "WARNING", "error")
+            append_runtime_log("请求被拒绝：尚未配置上游 API Key", "WARNING", "error", {
+                "source": "配置缺失",
+                "question": display_question[:300],
+                "answer": "请先在设置中配置上游 API Key",
+                "type": question_type or "-",
+                "duration_ms": elapsed_ms(),
+            })
             return jsonify({"code": 0, "msg": "请先在设置中配置上游 API Key"})
 
-        prompt = parse_question_and_options(question, options, question_type)
+        target_model = Config.effective_vision_model() if has_images else Config.OPENAI_MODEL
+        user_content = build_user_message_content(
+            question,
+            options,
+            question_type,
+            images=images,
+            suggestion_title=suggestion_title,
+            suggestion_options=suggestion_options,
+        )
+        system_prompt = (
+            "你是一个专业的考试答题助手，擅长识别题目和选项中的图片与数学公式。"
+            "请结合 [图片1]、[图片2] 等图像内容直接给出最终答案，不要解释。"
+            "单选题只返回选项内容；多选题使用#分隔；判断题返回正确或错误；填空题直接返回答案。"
+            if has_images
+            else (
+                "你是一个专业的考试答题助手。请直接给出答案，不要解释。"
+                "单选题只返回选项内容；多选题使用#分隔；判断题返回正确或错误；"
+                "填空题直接返回答案。"
+            )
+        )
+
         increment_metric("upstream_requests")
-        append_runtime_log("调用上游模型", "INFO", "upstream", {
-            "model": Config.OPENAI_MODEL, "question": question[:120],
-            "type": question_type or "-",
-        })
         response = client.chat.completions.create(
-            model=Config.OPENAI_MODEL,
+            model=target_model,
             temperature=Config.TEMPERATURE,
             max_tokens=Config.MAX_TOKENS,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "你是一个专业的考试答题助手。请直接给出答案，不要解释。"
-                        "单选题只返回选项内容；多选题使用#分隔；判断题返回正确或错误；"
-                        "填空题直接返回答案。"
-                    ),
-                },
-                {"role": "user", "content": prompt},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
             ],
         )
         ai_answer = (response.choices[0].message.content or "").strip()
         if not ai_answer:
             raise RuntimeError("上游模型返回了空答案")
         processed_answer = extract_answer(ai_answer, question_type)
+        prompt_tokens, completion_tokens = _extract_usage_tokens(response)
 
         if cache:
-            cache.set(question, processed_answer, question_type, options)
-        question_bank.upsert(question, question_type, options, processed_answer)
-        record_qa(question, question_type, options, processed_answer, "上游模型")
-        append_runtime_log("上游模型回答完成", "INFO", "upstream", {
-            "model": Config.OPENAI_MODEL, "question": question[:120],
-            "answer": processed_answer[:200], "type": question_type or "-",
-        })
-        return jsonify(format_answer_for_ocs(question, processed_answer))
+            cache.set(cache_question, processed_answer, question_type, cache_options, images_hash)
+        if not has_images:
+            question_bank.upsert(question, question_type, options, processed_answer)
+
+        record_qa(display_question, question_type, options, processed_answer, "上游模型")
+        done_detail: Dict[str, Any] = {
+            "source": "多模态" if has_images else "上游模型",
+            "model": target_model,
+            "question": display_question[:300],
+            "options": options[:400] if options else "",
+            "answer": processed_answer[:300],
+            "type": question_type or "-",
+            "duration_ms": elapsed_ms(),
+        }
+        if has_images:
+            done_detail["images"] = len(images)
+        if prompt_tokens is not None or completion_tokens is not None:
+            done_detail["prompt_tokens"] = prompt_tokens or 0
+            done_detail["completion_tokens"] = completion_tokens or 0
+        append_runtime_log("上游模型回答完成", "INFO", "upstream", done_detail)
+        return jsonify(format_answer_for_ocs(display_question, processed_answer))
     except Exception as exc:
         increment_metric("errors")
-        append_runtime_log(f"处理题目时发生错误: {exc}", "ERROR", "error", {
-            "question": question[:120] if question else "-",
-        })
+        if has_images and _is_vision_unsupported_error(exc):
+            model_name = target_model or Config.effective_vision_model()
+            friendly = f"当前模型（{model_name}）不支持图片输入，请在「服务配置」中配置支持多模态的视觉模型"
+            append_runtime_log(friendly, "ERROR", "error", {
+                "source": "多模态",
+                "model": model_name,
+                "question": (display_question or question or "-")[:300],
+                "answer": friendly,
+                "type": question_type or "-",
+                "images": len(images),
+                "duration_ms": elapsed_ms(),
+            })
+            return jsonify({"code": 0, "msg": friendly})
+        err_detail: Dict[str, Any] = {
+            "source": "多模态" if has_images else "上游模型",
+            "question": (display_question or question or "-")[:300],
+            "answer": str(exc)[:300],
+            "type": question_type or "-",
+            "duration_ms": elapsed_ms(),
+        }
+        if target_model:
+            err_detail["model"] = target_model
+        if has_images:
+            err_detail["images"] = len(images)
+        append_runtime_log(f"处理题目失败: {exc}", "ERROR", "error", err_detail)
         return jsonify({"code": 0, "msg": f"发生错误: {exc}"})
 
 
@@ -315,7 +478,7 @@ def get_runtime_logs():
     except ValueError:
         limit = 200
     with runtime_log_lock:
-        entries = list(runtime_logs)[-limit:]
+        entries = list(reversed(list(runtime_logs)[-limit:]))
     return jsonify({"logs": entries, "total": len(entries)})
 
 
@@ -375,6 +538,7 @@ def clear_cache():
     if cache is None:
         return jsonify({"success": False, "message": "缓存未启用"})
     cache.clear()
+    append_runtime_log("内存缓存已清除", "INFO", "system", {"source": "系统"})
     return jsonify({"success": True, "message": "缓存已清除"})
 
 
@@ -392,6 +556,12 @@ def import_question_bank():
         result = question_bank.import_records(payload)
     except (ValueError, TypeError) as exc:
         return jsonify({"success": False, "message": str(exc)}), 400
+    append_runtime_log(
+        f"题库导入完成：有效 {result['imported']} 条，跳过 {result['skipped']} 条",
+        "INFO",
+        "system",
+        {"source": "题库管理", "bank_size": result["total"]},
+    )
     return jsonify({"success": True, **result})
 
 
@@ -411,28 +581,41 @@ def clear_question_bank():
     if not verify_access_token():
         return auth_error()
     question_bank.clear()
+    append_runtime_log("本地题库已清空", "INFO", "system", {"source": "题库管理", "bank_size": 0})
     return jsonify({"success": True, "message": "本地题库已清空"})
 
 
 @app.route("/api/ocs-config", methods=["GET"])
 def ocs_config():
     base_url = request.host_url.rstrip("/")
-    return jsonify(
-        [
-            {
-                "name": "OCS2API",
-                "url": f"{base_url}/api/search",
-                "method": "get",
-                "contentType": "json",
-                "data": {
-                    "title": "${title}",
-                    "type": "${type}",
-                    "options": "${options}",
-                },
-                "handler": "return (res)=> res.code === 1 ? [res.question, res.answer] : [res.msg, undefined]",
-            }
-        ]
+    include_token = request.args.get("include_token", "").strip().lower() in {"1", "true", "yes"}
+    is_local = request.remote_addr in {None, "127.0.0.1", "::1"}
+    can_include_token = bool(
+        Config.ACCESS_TOKEN
+        and include_token
+        and (is_local or verify_access_token())
     )
+    entry: Dict[str, Any] = {
+        "name": "OCS2API",
+        "url": f"{base_url}/api/search",
+        "method": "post",
+        "type": "GM_xmlhttpRequest",
+        "contentType": "json",
+    }
+    if can_include_token:
+        entry["headers"] = {"X-Access-Token": Config.ACCESS_TOKEN}
+    entry["data"] = {
+        "title": "${title}",
+        "type": "${type}",
+        "options": "${options}",
+        "suggestion_title": "${suggestion_title}",
+        "suggestion_options": "${suggestion_options}",
+        "images": {
+            "handler": "return (env) => env.images || []",
+        },
+    }
+    entry["handler"] = "return (res)=> res.code === 1 ? [res.question, res.answer] : [res.msg, undefined]"
+    return jsonify([entry])
 
 
 @app.route("/", methods=["GET"])

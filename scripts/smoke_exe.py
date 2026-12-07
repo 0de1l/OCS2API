@@ -22,12 +22,17 @@ def main():
         raise SystemExit("A Windows build of OCS2API.exe is required")
 
     with socket.socket() as probe:
-        try:
-            probe.bind(("127.0.0.1", 5000))
-            port = 5000
-        except OSError:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        if probe.connect_ex(("127.0.0.1", 5000)) == 0:
+            with socket.socket() as free_probe:
+                free_probe.bind(("127.0.0.1", 0))
+                port = free_probe.getsockname()[1]
+        else:
+            try:
+                probe.bind(("127.0.0.1", 5000))
+                port = 5000
+            except OSError:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
 
     with tempfile.TemporaryDirectory(prefix="ocs2api-smoke-") as directory:
         root = Path(directory)

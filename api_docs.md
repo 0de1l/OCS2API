@@ -40,9 +40,12 @@
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `title` | string | 是 | 题目，去除首尾空白后不能为空 |
+| `title` | string | 否* | 题目文本；与 `suggestion_title`、`images` 不能同时为空 |
 | `type` | string | 否 | `single` 单选、`multiple` 多选、`judgement` 判断、`completion` 填空；默认空 |
 | `options` | string | 否 | 原始选项文本；默认空 |
+| `suggestion_title` | string | 否 | OCS 图片题优化生成的带 `[图片1]` 占位符题干 |
+| `suggestion_options` | string | 否 | OCS 图片题优化生成的带 `[图片N]` 占位符选项 |
+| `images` | string[] | 否 | 图片列表，元素为 `data:image/...;base64,...` 或 `http(s)://` 图片链接，单题最多 8 张、单张上限 4MB、总计上限 12MB |
 
 POST 请求体示例：
 
@@ -56,7 +59,7 @@ POST 请求体示例：
 {"code": 1, "question": "1 + 1 等于多少？", "answer": "2"}
 ```
 
-顺序为本地题库、内存缓存、上游模型。题目、题型和选项分别执行 `strip()` 后完全匹配，不归一化内部空格、换行、标点、大小写或选项顺序，空字段不是通配符。上游答案成功后写入题库，并在启用时写入缓存；本地命中不要求 Key。多选上游答案仅做启发式 `#` 分隔处理，不保证格式和正确性；本地题库答案按存储值返回。
+顺序为本地题库、内存缓存、上游模型。纯文本题目按题目、题型和选项分别执行 `strip()` 后完全匹配，不归一化内部空格、换行、标点、大小写或选项顺序，空字段不是通配符；上游答案成功后写入题库，并在启用时写入缓存。含 `images` 的多模态题目跳过本地文本题库匹配且不写入 `question_bank.json`，仅按文本与图片内容哈希（SHA-256）进行进程内缓存，并优先调用 `vision_model`（留空则复用 `openai_model`）。本地命中不要求 Key。多选上游答案仅做启发式 `#` 分隔处理，不保证格式和正确性；本地题库答案按存储值返回。
 
 | 情况 | HTTP 状态 | 响应 |
 | --- | --- | --- |
@@ -131,13 +134,13 @@ exe 只读取同目录配置，不读取 `.env` 或运行环境中的配置值�
 
 ## 日志与缓存
 
-`GET /api/logs?limit=200` 返回最近日志，按旧到新排列。`limit` 默认 200，整数限制在 1 至 300，不能转换时回退到 200：
+`GET /api/logs?limit=200` 返回最近业务日志，按**时间倒序（最新在前）**排列，不包含轮询接口的 HTTP 访问日志。`limit` 默认 200，整数限制在 1 至 300，不能转换时回退到 200：
 
 ```json
-{"logs": [{"time": "12:34:56", "level": "INFO", "message": "运行日志已清空"}], "total": 1}
+{"logs": [{"time": "12:34:56", "timestamp": "2026-12-07 12:34:56", "level": "INFO", "category": "system", "message": "运行日志已清空"}], "total": 1}
 ```
 
-`total` 是本次返回数量。内存最多保留 300 条，页面每 3 秒取最近 200 条，没有持久日志文件保证。
+`total` 是本次返回数量。答题日志在 `detail` 中附带来源、模型、题目、答案、图片数、Token 用量与耗时（`duration_ms`）。内存最多保留 300 条，页面每 3 秒自动刷新，没有持久日志文件保证。
 
 `POST /api/logs/clear` 返回 `{"success":true,"message":"运行日志已清空"}`。清空后追加一条清空操作日志。以上日志接口均不校验令牌。
 
@@ -172,27 +175,35 @@ exe 只读取同目录配置，不读取 `.env` 或运行环境中的配置值�
 
 ## OCS 配置
 
-`GET /api/ocs-config` 返回配置数组，URL 取自请求的主机和端口。当前接口和页面一键复制都不含令牌。启用令牌时，手动在 GET 配置的 `data` 中加入 `token`：
+`GET /api/ocs-config` 返回兼容 OCS v5.8+ 图片题优化的配置数组（`POST` + `GM_xmlhttpRequest`），URL 取自请求的主机和端口。默认响应不含令牌；当从本机回环地址请求或携带有效 `X-Access-Token` 且附带 `?include_token=1` 时（Web 控制台一键复制使用），若已配置 `access_token` 会自动填入 `headers["X-Access-Token"]`：
 
 ```json
 [
   {
     "name": "OCS2API",
     "url": "http://127.0.0.1:5000/api/search",
-    "method": "get",
+    "method": "post",
+    "type": "GM_xmlhttpRequest",
     "contentType": "json",
+    "headers": {
+      "X-Access-Token": "REPLACE_WITH_YOUR_ACCESS_TOKEN"
+    },
     "data": {
       "title": "${title}",
       "type": "${type}",
       "options": "${options}",
-      "token": "REPLACE_WITH_YOUR_ACCESS_TOKEN"
+      "suggestion_title": "${suggestion_title}",
+      "suggestion_options": "${suggestion_options}",
+      "images": {
+        "handler": "return (env) => env.images || []"
+      }
     },
     "handler": "return (res)=> res.code === 1 ? [res.question, res.answer] : [res.msg, undefined]"
   }
 ]
 ```
 
-未启用时删除 `token` 即可；`name` 可自定义。端口变更后从新地址重新获取配置，不分享含真实令牌的内容。
+未启用令牌时无需 `headers`；`name` 可自定义。端口变更后从新地址重新获取配置，不分享含真实令牌的内容。
 
 ## 关闭服务
 

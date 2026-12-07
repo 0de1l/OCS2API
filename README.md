@@ -93,6 +93,7 @@ exe 的配置和题库始终位于 exe 同目录。源码默认位于 `config.py
 | `openai_api_base` | `OPENAI_API_BASE` | `https://api.openai.com/v1` | 上游 API Base URL，不能为空；兼容服务按其说明填写，通常含 `/v1` |
 | `openai_api_key` | `OPENAI_API_KEY` | 空字符串 | 上游 Key，明文保存在本地配置中 |
 | `openai_model` | `OPENAI_MODEL` | `gpt-4o-mini` | 由上游支持的模型标识；留空会回退到默认值 |
+| `vision_model` | `VISION_MODEL` | 空字符串 | 可选，含图片/公式题目使用的视觉模型；留空默认复用 `openai_model` |
 | `access_token` | `ACCESS_TOKEN` | 空字符串 | 非空时对部分接口启用令牌校验 |
 | `log_level` | `LOG_LEVEL` | `INFO` | 如 `DEBUG`、`INFO`、`WARNING`；日志级别在启动时应用 |
 | `max_tokens` | `MAX_TOKENS` | `500` | 正整数，传给上游的输出 Token 上限 |
@@ -138,30 +139,25 @@ JSON 布尔值使用 `true` / `false`；环境值 `1`、`true`、`yes`、`on`（
   {
     "name": "OCS2API",
     "url": "http://127.0.0.1:5000/api/search",
-    "method": "get",
+    "method": "post",
+    "type": "GM_xmlhttpRequest",
     "contentType": "json",
     "data": {
       "title": "${title}",
       "type": "${type}",
-      "options": "${options}"
+      "options": "${options}",
+      "suggestion_title": "${suggestion_title}",
+      "suggestion_options": "${suggestion_options}",
+      "images": {
+        "handler": "return (env) => env.images || []"
+      }
     },
     "handler": "return (res)=> res.code === 1 ? [res.question, res.answer] : [res.msg, undefined]"
   }
 ]
 ```
 
-**当前一键复制不包含访问令牌。** 如果配置了 `access_token`，须自行在上面对象的 `data` 中加入 `token`，例如替换为：
-
-```json
-{
-  "title": "${title}",
-  "type": "${type}",
-  "options": "${options}",
-  "token": "REPLACE_WITH_YOUR_ACCESS_TOKEN"
-}
-```
-
-GET 模式下 `data.token` 作为查询参数发送。其他客户端可使用 `X-Access-Token` 请求头；把令牌放在 POST JSON 请求体中不会通过校验。不要分享含真实令牌的配置。复制的 URL 来自当前访问页面的主机和端口；更改端口并重启后，应从新地址重新获取。若 OCS 脚本管理器提示连接权限，允许其访问对应的本机地址。
+**本机管理页面一键复制已支持直接粘贴使用。** 若配置了 `access_token`，从本机页面复制的配置会自动附带 `"headers": {"X-Access-Token": "..."}`（非本机未鉴权访问不会返回令牌）；不要对外分享含真实令牌的配置。含图片/公式的题目会通过多模态消息调用 `vision_model`（留空时复用主模型），且仅存内存缓存、不写入本地题库 `question_bank.json`。复制的 URL 来自当前访问页面的主机和端口；更改端口并重启后，应从新地址重新获取。若 OCS 脚本管理器提示连接权限，允许其访问对应的本机地址。
 
 完整请求参数、响应、错误状态和管理接口见 [API 文档](api_docs.md)。
 

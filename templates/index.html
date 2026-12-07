@@ -107,9 +107,14 @@
                                     <span>上游模型 URL</span>
                                     <input id="openai-api-base" name="openai_api_base" type="url" placeholder="https://api.openai.com/v1" required>
                                 </label>
-                                <label class="field field-wide">
+                                <label class="field">
                                     <span>模型名称</span>
                                     <input id="openai-model" name="openai_model" type="text" placeholder="gpt-4o-mini" required>
+                                </label>
+                                <label class="field">
+                                    <span>视觉模型 <small class="inline-note">可选，用于图片/公式题</small></span>
+                                    <input id="vision-model" name="vision_model" type="text" placeholder="留空则默认复用主模型">
+                                    <small>仅含图片题目调用；图片题不写入本地题库，仅保留内存缓存。</small>
                                 </label>
                                 <label class="field field-wide">
                                     <span>API Key <small class="inline-note" id="api-key-state"></small></span>
@@ -142,6 +147,7 @@
                         <div class="status-list">
                             <div class="status-row"><span>上游连接</span><strong id="upstream-status">检测中</strong></div>
                             <div class="status-row"><span>当前模型</span><strong id="status-model">--</strong></div>
+                            <div class="status-row"><span>视觉模型</span><strong id="status-vision-model">--</strong></div>
                             <div class="status-row"><span>缓存项目</span><strong id="status-cache">--</strong></div>
                             <div class="status-row"><span>上游请求</span><strong id="status-upstream-requests">--</strong></div>
                         </div>
@@ -156,13 +162,51 @@
                     <div class="panel-heading">
                         <div><span class="section-index">03</span><h3>运行日志</h3></div>
                         <div class="terminal-actions">
-                            <span class="live-indicator"><i></i>实时更新</span>
+                            <span class="live-indicator"><i></i>实时更新 · 时间倒序</span>
                             <span class="panel-hint" id="log-count">0 条</span>
                             <button class="quiet-button" id="clear-logs" type="button">清空</button>
                         </div>
                     </div>
+                    <div class="log-toolbar">
+                        <div class="log-filters">
+                            <input class="log-search-input" id="log-search" type="search" placeholder="搜索题目、答案或模型...">
+                            <select class="log-select" id="log-filter-type" aria-label="日志类型筛选">
+                                <option value="all">全部记录</option>
+                                <option value="qa">仅答题记录</option>
+                                <option value="upstream">上游模型</option>
+                                <option value="multimodal">多模态图片</option>
+                                <option value="hit">本地 / 缓存命中</option>
+                                <option value="error">异常错误</option>
+                                <option value="system">系统与配置</option>
+                            </select>
+                            <button class="quiet-button" id="log-reset" type="button">重置</button>
+                        </div>
+                        <div class="log-summary" id="log-summary">
+                            <span class="summary-chip accent-blue"><b>记录</b><em id="log-stat-total">0</em></span>
+                            <span class="summary-chip accent-green"><b>本地/缓存命中</b><em id="log-stat-hits">0</em></span>
+                            <span class="summary-chip accent-purple"><b>上游调用</b><em id="log-stat-upstream">0</em></span>
+                            <span class="summary-chip accent-cyan"><b>Token</b><em id="log-stat-tokens">0 / 0</em></span>
+                            <span class="summary-chip accent-orange"><b>平均耗时</b><em id="log-stat-latency">--</em></span>
+                        </div>
+                    </div>
                     <div class="log-container" id="log-container">
                         <div class="log-empty" id="log-empty">等待日志数据...</div>
+                    </div>
+                    <div class="log-pagination" id="log-pagination">
+                        <span class="pagination-total" id="log-page-total">总计: 0 条</span>
+                        <div class="pagination-controls">
+                            <label class="pagination-size">
+                                <span>每页行数</span>
+                                <select class="log-select compact" id="log-page-size">
+                                    <option value="20" selected>20</option>
+                                    <option value="50">50</option>
+                                    <option value="100">100</option>
+                                </select>
+                            </label>
+                            <button class="page-btn" id="log-prev-page" type="button" aria-label="上一页">‹</button>
+                            <span class="page-indicator" id="log-page-indicator">1 / 1</span>
+                            <button class="page-btn" id="log-next-page" type="button" aria-label="下一页">›</button>
+                        </div>
                     </div>
                 </section>
             </div>
@@ -196,19 +240,21 @@
                         <div><span class="section-index">05</span><h3>OCS 配置</h3></div>
                         <button class="secondary-button" id="copy-ocs" type="button">复制配置</button>
                     </div>
-                    <p class="panel-description">将以下配置粘贴到 OCS 自定义题库中，URL 会自动使用当前服务端口。</p>
+                    <p class="panel-description" id="ocs-config-hint">点击右侧「复制配置」，直接粘贴到 OCS「通用 → 全局设置 → 题库配置」即可使用（已启用 POST + GM_xmlhttpRequest 与图片/公式多模态协议，URL 自动适配当前服务地址）。</p>
                     <pre class="code-block" id="ocs-config">加载中...</pre>
                 </section>
 
                 <section class="panel test-panel">
                     <div class="panel-heading">
                         <div><span class="section-index">06</span><h3>在线测试</h3></div>
-                        <span class="panel-hint">验证服务响应</span>
+                        <span class="panel-hint">支持纯文本及图片/公式测试（可粘贴截图）</span>
                     </div>
                     <form id="test-form" class="test-form">
-                        <input id="test-question" type="text" placeholder="输入一道题目，例如：中国的首都是哪里？" required>
+                        <input id="test-question" type="text" placeholder="输入题目，或直接 Ctrl+V 粘贴题目截图...">
+                        <label class="secondary-button file-button" title="上传题目图片或公式截图"><input id="test-image-input" type="file" accept="image/*" multiple>添加图片</label>
                         <button class="primary-button" type="submit"><span>获取答案</span><b>→</b></button>
                     </form>
+                    <div class="test-image-list" id="test-image-list" hidden></div>
                     <pre class="test-result" id="test-result">等待测试...</pre>
                 </section>
             </div>

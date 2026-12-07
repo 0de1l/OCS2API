@@ -24,6 +24,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "openai_api_base": "https://api.openai.com/v1",
     "openai_api_key": "",
     "openai_model": "gpt-4o-mini",
+    "vision_model": "",
     "access_token": "",
     "log_level": "INFO",
     "max_tokens": 500,
@@ -59,6 +60,7 @@ def _source_environment() -> Dict[str, Any]:
         "OPENAI_API_BASE": "openai_api_base",
         "OPENAI_API_KEY": "openai_api_key",
         "OPENAI_MODEL": "openai_model",
+        "VISION_MODEL": "vision_model",
         "ACCESS_TOKEN": "access_token",
         "LOG_LEVEL": "log_level",
         "MAX_TOKENS": "max_tokens",
@@ -105,6 +107,7 @@ def normalize_settings(values: Dict[str, Any]) -> Dict[str, Any]:
             "openai_api_base": str(settings["openai_api_base"]).strip().rstrip("/"),
             "openai_api_key": str(settings.get("openai_api_key") or "").strip(),
             "openai_model": str(settings["openai_model"]).strip() or DEFAULT_SETTINGS["openai_model"],
+            "vision_model": str(settings.get("vision_model") or "").strip(),
             "access_token": str(settings.get("access_token") or "").strip(),
             "log_level": str(settings.get("log_level") or "INFO").strip().upper(),
             "max_tokens": max_tokens,
@@ -161,6 +164,7 @@ class Config:
             "port",
             "openai_api_base",
             "openai_model",
+            "vision_model",
             "log_level",
             "max_tokens",
             "temperature",
@@ -195,6 +199,7 @@ class Config:
             "port": cls.PORT,
             "openai_api_base": cls.OPENAI_API_BASE,
             "openai_model": cls.OPENAI_MODEL,
+            "vision_model": cls.VISION_MODEL,
             "max_tokens": cls.MAX_TOKENS,
             "temperature": cls.TEMPERATURE,
             "enable_cache": cls.ENABLE_CACHE,
@@ -209,6 +214,10 @@ class Config:
     @classmethod
     def api_key(cls) -> str:
         return cls.OPENAI_API_KEY
+
+    @classmethod
+    def effective_vision_model(cls) -> str:
+        return cls.VISION_MODEL or cls.OPENAI_MODEL
 
 
 Config.reload()
